@@ -51,4 +51,5 @@ test('persist then load round-trips', () => {
   persist(dir, { ...load(dir), xp: 42, name: 'Pip' });
   const s = load(dir);
   assert.strictEqual(s.xp, 42);
+  assert.ok(!fs.readdirSync(dir).some((f) => f.endsWith('.tmp')));
 });

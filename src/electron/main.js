@@ -16,6 +16,7 @@ const {
 } = electron;
 const fs = require('fs');
 const path = require('path');
+const { pathToFileURL } = require('url');
 const store = require('../pet/store');
 const { tick, deriveMood } = require('../pet/tick');
 const { REACTION_STATES, STATES } = require('../pet/state');
@@ -79,6 +80,8 @@ let dragOffset = null;
 let isQuitting = false;
 let roam = null;
 let hovering = false;
+let aiInFlight = false;
+let repoIsGit = false;
 
 function dataDir() {
   return app.getPath('userData');
@@ -136,7 +139,7 @@ function broadcast(message = null) {
 function settingsView() {
   return {
     ...settingsStore.publicView(settings),
-    repoIsGit: hooks.isGitRoot(settings.repoDir || process.cwd()),
+    repoIsGit,
   };
 }
 
@@ -175,27 +178,46 @@ function maybeSpeakGenerated(event, canned, snapshot) {
     return;
   }
   const budget = aiBudget();
-  if (!budget.key || !budget.ok || !isSpecial(event)) {
+  if (aiInFlight || !budget.key || !budget.ok || !isSpecial(event)) {
     speak(event, canned);
     scheduleReturnToIdle();
     return;
   }
-  petState = { ...snapshot, state: STATES.thinking };
+  const day = dayKey();
+  const used = petState.aiLinesToday && petState.aiLinesToday.day === day ? petState.aiLinesToday.count : 0;
+  aiInFlight = true;
+  petState = {
+    ...petState,
+    state: STATES.thinking,
+    lastAiAt: Date.now(),
+    aiLinesToday: { day, count: used + 1 },
+  };
+  persistPet();
   broadcast(null);
-  generateLine({ event, state: snapshot, apiKey: budget.key }).then((line) => {
-    if (!petState) return;
-    // Restore the event reaction (celebrating / curious / sad) rather than
-    // leaving `thinking` in place, which would skip the visible reaction.
-    petState = snapshot;
-    if (line) {
-      const day = dayKey();
-      const used = petState.aiLinesToday && petState.aiLinesToday.day === day ? petState.aiLinesToday.count : 0;
-      petState = { ...petState, lastAiAt: Date.now(), aiLinesToday: { day, count: used + 1 } };
-    }
-    persistPet();
-    speak(event, line || canned);
-    scheduleReturnToIdle();
-  });
+  generateLine({ event, state: snapshot, apiKey: budget.key })
+    .catch(() => null)
+    .then((line) => {
+      aiInFlight = false;
+      if (!petState) return;
+      // Restore the event reaction (celebrating / curious / sad) only if
+      // nothing else has changed the pet's state while thinking.
+      if (petState.state === STATES.thinking) {
+        petState = {
+          ...petState,
+          state: snapshot.state,
+          mood: deriveMood({ ...petState, state: snapshot.state }),
+        };
+      }
+      if (!line) {
+        const cur = petState.aiLinesToday;
+        if (cur && cur.day === day && cur.count > 0) {
+          petState = { ...petState, aiLinesToday: { day, count: cur.count - 1 } };
+        }
+      }
+      persistPet();
+      speak(event, line || canned);
+      scheduleReturnToIdle();
+    });
 }
 
 function commit(result) {
@@ -225,7 +247,7 @@ function handleEvent(type) {
   }
 }
 
-function greetIfNeeded(idleSeconds) {
+function greetIfNeeded(idleSeconds, prevSeenAt) {
   const today = dayKey();
   if (!petState.hatchedAt) {
     petState = { ...petState, hatchedAt: Date.now(), lastGreetingDay: today, lastSeenAt: Date.now(), state: STATES.curious };
@@ -235,7 +257,7 @@ function greetIfNeeded(idleSeconds) {
     return true;
   }
   // Long absence. lastSeenAt === 0 means unknown — never treat that as a holiday.
-  const seenAt = petState.lastSeenAt || 0;
+  const seenAt = prevSeenAt !== undefined ? prevSeenAt : (petState.lastSeenAt || 0);
   if (seenAt > 0 && Date.now() - seenAt >= ABSENCE_MS && idleSeconds < 180) {
     petState = { ...petState, lastSeenAt: Date.now(), lastGreetingDay: today, state: STATES.curious };
     Object.assign(petState, note(petState, { kind: 'absence' }, Date.now()));
@@ -269,10 +291,12 @@ function handleTick() {
   } catch {
     idleSeconds = 0;
   }
+  // Capture previous lastSeenAt before refreshing so LONG_ABSENCE fires on wake/resume.
+  const prevSeenAt = petState.lastSeenAt || 0;
   // Refresh the "last seen" clock every tick, so a crash still leaves a value
   // that is at most ~30s stale rather than a days-old clean-quit timestamp.
   petState = { ...petState, lastSeenAt: Date.now() };
-  if (greetIfNeeded(idleSeconds)) return;
+  if (greetIfNeeded(idleSeconds, prevSeenAt)) return;
   const result = tick(petState, { now: Date.now(), idleSeconds });
   if (!result || !result.state) return;
 
@@ -347,11 +371,16 @@ function applyClickThrough() {
 }
 
 function applySettings(patch) {
+  const prevRepoDir = settings ? (settings.repoDir || '') : '';
   const next = { ...settings, ...patch };
   if (patch && Object.prototype.hasOwnProperty.call(patch, 'apiKey')) {
     if (patch.apiKey === undefined) delete next.apiKey;
   }
   settings = settingsStore.persist(dataDir(), next);
+  const nextRepoDir = settings.repoDir || '';
+  if (nextRepoDir !== prevRepoDir) {
+    repoIsGit = hooks.isGitRoot(nextRepoDir || process.cwd());
+  }
   if (petState && petState.name !== settings.name) {
     const previousName = petState.name || '';
     const namedAt = Date.now();
@@ -498,8 +527,32 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
       backgroundThrottling: false,
     },
+  });
+  const expectedFileUrl = pathToFileURL(path.join(__dirname, '..', '..', 'out', 'index.html')).href;
+  const normalizeUrl = (u) => (process.platform === 'win32' ? u.toLowerCase() : u);
+  let devOrigin = null;
+  if (isDev) {
+    try {
+      devOrigin = new URL(process.env.ELECTRON_START_URL || 'http://localhost:3000').origin;
+    } catch {
+      devOrigin = 'http://localhost:3000';
+    }
+  }
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    if (isDev && devOrigin) {
+      try {
+        if (new URL(url).origin === devOrigin) return;
+      } catch {
+        /* fall through and deny */
+      }
+    } else if (normalizeUrl(url.split('#')[0].split('?')[0]) === normalizeUrl(expectedFileUrl)) {
+      return;
+    }
+    event.preventDefault();
   });
   mainWindow.removeMenu();
   applyAlwaysOnTop();
@@ -560,6 +613,7 @@ app.whenReady().then(() => {
   // A desktop pet with no window chrome has no business in the Dock.
   if (process.platform === 'darwin' && app.dock) app.dock.hide();
   settings = settingsStore.load(dir);
+  repoIsGit = hooks.isGitRoot(settings.repoDir || process.cwd());
   petState = store.load(dir);
   if (settings.name && petState.name !== settings.name) petState.name = settings.name;
 
@@ -697,7 +751,10 @@ app.on('window-all-closed', () => {
 
 app.on('before-quit', () => {
   isQuitting = true;
-  if (petState) petState = { ...petState, lastSeenAt: Date.now() };
+  if (petState) {
+    petState = { ...petState, lastSeenAt: Date.now() };
+    persistPet();
+  }
   saveLastBounds();
   if (tickTimer) clearInterval(tickTimer);
   if (returnTimer) clearTimeout(returnTimer);

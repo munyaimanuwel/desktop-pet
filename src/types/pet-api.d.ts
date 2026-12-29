@@ -58,7 +58,6 @@ declare global {
       setHover: (on: boolean) => void;
       openMenu: () => void;
       onOpenSettings: (fn: () => void) => () => void;
-      onToggleHide: (fn: (hidden: boolean) => void) => void;
     };
   }
 }

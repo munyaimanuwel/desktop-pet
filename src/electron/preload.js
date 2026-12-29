@@ -32,5 +32,4 @@ contextBridge.exposeInMainWorld('petAPI', {
     ipcRenderer.on('pet:openSettings', listener);
     return () => ipcRenderer.removeListener('pet:openSettings', listener);
   },
-  onToggleHide: (fn) => ipcRenderer.on('pet:toggleHide', (_, v) => fn(v)),
 });

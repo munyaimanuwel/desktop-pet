@@ -82,23 +82,39 @@ function start({ onEvent, repoDir = process.cwd(), log = console, port = PORT } 
       res.writeHead(404).end();
       return;
     }
+    if (req.headers.origin !== undefined) {
+      res.writeHead(403).end();
+      return;
+    }
+    const contentType = String(req.headers['content-type'] || '')
+      .split(';')[0]
+      .trim()
+      .toLowerCase();
+    if (contentType !== 'application/json') {
+      res.writeHead(415).end();
+      return;
+    }
 
-    let body = '';
+    const chunks = [];
+    let bytes = 0;
     let aborted = false;
     req.on('error', () => {});
     req.on('data', (c) => {
       if (aborted) return;
-      body += c;
-      if (body.length > MAX_BODY) {
+      const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
+      bytes += buf.length;
+      if (bytes > MAX_BODY) {
         aborted = true;
         res.writeHead(413).end();
         req.destroy();
+        return;
       }
+      chunks.push(buf);
     });
     req.on('end', () => {
       if (aborted) return;
       try {
-        const parsed = JSON.parse(body);
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
         const type = parsed && parsed.type;
         const source = parsed && typeof parsed.source === 'string' ? parsed.source : '';
         const dir = parsed && typeof parsed.cwd === 'string' ? parsed.cwd : '';
@@ -115,6 +131,12 @@ function start({ onEvent, repoDir = process.cwd(), log = console, port = PORT } 
   });
 
   let resolveReady;
+  let settled = false;
+  const settleReady = (value) => {
+    if (settled) return;
+    settled = true;
+    resolveReady(value);
+  };
   const ready = new Promise((resolve) => {
     resolveReady = resolve;
   });
@@ -124,7 +146,7 @@ function start({ onEvent, repoDir = process.cwd(), log = console, port = PORT } 
       const addr = server.address();
       const actual = addr && typeof addr === 'object' ? addr.port : port;
       log.info(`[pet] event server listening on http://127.0.0.1:${actual}`);
-      resolveReady(actual);
+      settleReady(actual);
     });
   server.on('error', (err) => {
     if (err.code === 'EADDRINUSE') {
@@ -132,6 +154,7 @@ function start({ onEvent, repoDir = process.cwd(), log = console, port = PORT } 
     } else {
       log.error('[pet] event server error:', err);
     }
+    settleReady(null);
   });
   listen();
 
@@ -139,7 +162,7 @@ function start({ onEvent, repoDir = process.cwd(), log = console, port = PORT } 
     ready,
     stop() {
       clearInterval(pollTimer);
-      server.close();
+      if (server.listening) server.close();
     },
     setRepoDir(dir) {
       cwd = dir || process.cwd();

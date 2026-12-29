@@ -148,7 +148,21 @@ test('the fifth commit journals a busy day and speaks it once', () => {
   for (let i = 0; i < 5; i++) {
     state = applyEvent(state, 'COMMIT', { now: 1000 + i * 70 * 1000 }).state;
   }
-  assert.ok(state.journal.some((f) => f.kind === 'busy-day'));
-  const sixth = applyEvent(state, 'COMMIT', { now: 1000 + 6 * 70 * 1000 });
+  assert.strictEqual(state.journal.filter((f) => f.kind === 'busy-day').length, 1);
+  // Follow-up non-commit events while commits === 5 must not duplicate busy-day.
+  const petted = applyEvent(state, 'PET', { now: 1000 + 6 * 70 * 1000 }).state;
+  const fed = applyEvent(petted, 'FEED', { now: 1000 + 7 * 70 * 1000 }).state;
+  assert.strictEqual(fed.journal.filter((f) => f.kind === 'busy-day').length, 1);
+  const sixth = applyEvent(fed, 'COMMIT', { now: 1000 + 8 * 70 * 1000 });
   assert.ok(!/commits today/i.test(sixth.message || ''));
+  assert.strictEqual(sixth.state.journal.filter((f) => f.kind === 'busy-day').length, 1);
+});
+
+test('the second push journals busy-day once and subsequent events do not duplicate it', () => {
+  let state = fresh();
+  state = applyEvent(state, 'PUSH', { now: 1000 }).state;
+  state = applyEvent(state, 'PUSH', { now: 1000 + 70 * 1000 }).state;
+  state = applyEvent(state, 'PET', { now: 1000 + 140 * 1000 }).state;
+  state = applyEvent(state, 'BUILD_SUCCESS', { now: 1000 + 210 * 1000 }).state;
+  assert.strictEqual(state.journal.filter((f) => f.kind === 'busy-day').length, 1);
 });

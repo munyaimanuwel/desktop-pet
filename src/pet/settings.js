@@ -46,18 +46,71 @@ function normalize(raw) {
   };
 }
 
-function load(dataDir) {
+function defaultCodec() {
+  let safe = null;
   try {
-    return normalize(JSON.parse(fs.readFileSync(fileFor(dataDir), 'utf8')));
+    const electron = require('electron');
+    if (electron && typeof electron === 'object' && electron.safeStorage) {
+      safe = electron.safeStorage;
+    }
+  } catch {
+    /* not running inside Electron */
+  }
+  if (!safe || typeof safe.isEncryptionAvailable !== 'function') return null;
+  try {
+    if (!safe.isEncryptionAvailable()) return null;
+  } catch {
+    return null;
+  }
+  return {
+    encrypt: (plain) => safe.encryptString(plain).toString('base64'),
+    decrypt: (encoded) => safe.decryptString(Buffer.from(encoded, 'base64')),
+  };
+}
+
+function writeJsonAtomic(filePath, data) {
+  const tmp = `${filePath}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
+    fs.renameSync(tmp, filePath);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      /* ignore cleanup errors */
+    }
+    throw err;
+  }
+}
+
+function load(dataDir, opts = {}) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(fileFor(dataDir), 'utf8'));
+    const next = normalize(raw);
+    const codec = opts.codec === undefined ? defaultCodec() : opts.codec;
+    if (raw && typeof raw.apiKeyEncrypted === 'string' && raw.apiKeyEncrypted && !next.apiKey && codec) {
+      try {
+        next.apiKey = String(codec.decrypt(raw.apiKeyEncrypted)).trim();
+      } catch {
+        next.apiKey = '';
+      }
+    }
+    return next;
   } catch {
     return defaults();
   }
 }
 
-function persist(dataDir, settings) {
+function persist(dataDir, settings, opts = {}) {
   const next = normalize(settings);
+  const codec = opts.codec === undefined ? defaultCodec() : opts.codec;
+  const onDisk = { ...next };
+  if (next.apiKey && codec) {
+    delete onDisk.apiKey;
+    onDisk.apiKeyEncrypted = codec.encrypt(next.apiKey);
+  }
   fs.mkdirSync(dataDir, { recursive: true });
-  fs.writeFileSync(fileFor(dataDir), JSON.stringify(next, null, 2));
+  writeJsonAtomic(fileFor(dataDir), onDisk);
   return next;
 }
 

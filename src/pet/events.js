@@ -114,7 +114,7 @@ function applyEvent(state, event, opts = {}) {
     next.lastPushAt = now;
   }
   const stats = next.dayStats;
-  if (stats && (stats.commits === 5 || stats.pushes === 2)) {
+  if (stats && ((event === 'COMMIT' && stats.commits === 5) || (event === 'PUSH' && stats.pushes === 2))) {
     Object.assign(next, note(next, { kind: 'busy-day', commits: stats.commits, pushes: stats.pushes }, now));
   }
 

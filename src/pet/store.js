@@ -81,9 +81,24 @@ function load(dataDir) {
   return normalize(readRaw(dataDir));
 }
 
+function writeJsonAtomic(filePath, data) {
+  const tmp = `${filePath}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
+    fs.renameSync(tmp, filePath);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      /* ignore cleanup errors */
+    }
+    throw err;
+  }
+}
+
 function persist(dataDir, state) {
   fs.mkdirSync(dataDir, { recursive: true });
-  fs.writeFileSync(fileFor(dataDir), JSON.stringify(state, null, 2));
+  writeJsonAtomic(fileFor(dataDir), state);
 }
 
 module.exports = { fileFor, load, persist, applyEvent, normalize };

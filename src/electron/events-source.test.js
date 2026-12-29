@@ -8,18 +8,19 @@ const { start, isPushTransition } = require('./events-source');
 const silent = { info() {}, warn() {}, error() {} };
 const NO_REPO = path.join(os.tmpdir(), 'pet-no-repo');
 
-function request(port, { method = 'POST', url = '/event', body } = {}) {
-  return new Promise((resolve, reject) => {
+function request(port, { method = 'POST', url = '/event', body, headers = {} } = {}) {
+  return new Promise((resolve) => {
     const data = body === undefined ? null : typeof body === 'string' ? body : JSON.stringify(body);
+    const baseHeaders = data
+      ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) }
+      : {};
     const req = http.request(
       {
         host: '127.0.0.1',
         port,
         path: url,
         method,
-        headers: data
-          ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) }
-          : {},
+        headers: { ...baseHeaders, ...headers },
       },
       (res) => {
         let out = '';
@@ -80,6 +81,50 @@ test('oversized body is rejected without parsing', async () => {
     const res = await request(port, { body: JSON.stringify({ type: 'COMMIT', pad: 'x'.repeat(6000) }) });
     assert.strictEqual(res.status, 413);
     assert.deepStrictEqual(events, []);
+  });
+});
+
+test('multi-byte UTF-8 body exceeding MAX_BODY bytes is rejected with 413', async () => {
+  await withServer(async (port, events) => {
+    // 1500 4-byte emoji chars = 1500 UTF-16 code units * 2 = 3000 JS length (< 4096),
+    // but 6000 UTF-8 bytes (> 4096 MAX_BODY).
+    const res = await request(port, { body: JSON.stringify({ type: 'COMMIT', pad: '🚀'.repeat(1500) }) });
+    assert.strictEqual(res.status, 413);
+    assert.deepStrictEqual(events, []);
+  });
+});
+
+test('request with Origin header is rejected with 403', async () => {
+  await withServer(async (port, events) => {
+    const res = await request(port, {
+      body: { type: 'COMMIT' },
+      headers: { Origin: 'https://evil.example' },
+    });
+    assert.strictEqual(res.status, 403);
+    assert.deepStrictEqual(events, []);
+  });
+});
+
+test('request with non-JSON Content-Type is rejected with 415', async () => {
+  await withServer(async (port, events) => {
+    const res = await request(port, {
+      body: JSON.stringify({ type: 'COMMIT' }),
+      headers: { 'Content-Type': 'text/plain' },
+    });
+    assert.strictEqual(res.status, 415);
+    assert.deepStrictEqual(events, []);
+  });
+});
+
+test('EADDRINUSE settles ready to null instead of hanging', async () => {
+  await withServer(async (port) => {
+    const duplicate = start({ onEvent: () => {}, repoDir: NO_REPO, log: silent, port });
+    try {
+      const bound = await duplicate.ready;
+      assert.strictEqual(bound, null);
+    } finally {
+      duplicate.stop();
+    }
   });
 });
 

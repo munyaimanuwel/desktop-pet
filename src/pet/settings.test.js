@@ -55,3 +55,25 @@ test('autoUpdate defaults on and can be turned off', () => {
   assert.strictEqual(normalize({ autoUpdate: false }).autoUpdate, false);
   assert.strictEqual(publicView(normalize({ autoUpdate: false })).autoUpdate, false);
 });
+
+test('persist and load encrypt apiKey with codec and leave no .tmp files', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pet-set-enc-'));
+  const codec = {
+    encrypt: (plain) => Buffer.from(plain, 'utf8').toString('base64'),
+    decrypt: (encoded) => Buffer.from(encoded, 'base64').toString('utf8'),
+  };
+  const sampleKey = 'xai-mock-key';
+  persist(dir, { name: 'Pip', apiKey: sampleKey }, { codec });
+
+  const files = fs.readdirSync(dir);
+  assert.ok(files.includes('settings.json'));
+  assert.ok(!files.some((f) => f.endsWith('.tmp')), `unexpected tmp file in ${files.join(', ')}`);
+
+  const raw = JSON.parse(fs.readFileSync(path.join(dir, 'settings.json'), 'utf8'));
+  assert.strictEqual(raw.apiKey, undefined);
+  assert.ok(typeof raw.apiKeyEncrypted === 'string' && raw.apiKeyEncrypted.length > 0);
+  assert.ok(!JSON.stringify(raw).includes(sampleKey));
+
+  const loaded = load(dir, { codec });
+  assert.strictEqual(loaded.apiKey, sampleKey);
+});
